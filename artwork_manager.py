@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -11,6 +12,10 @@ from config import (
     ARTWORK_MAX_RETRIES,
     ARTWORK_REQUEST_DELAY_SECONDS,
     ARTWORK_REQUESTS,
+    ARTWORK_STYLE_PREFERENCE,
+    TOOL_OR_EMULATOR_EXE_PARTS,
+    TOOL_OR_EMULATOR_EXE_SUFFIXES,
+    TOOL_OR_EMULATOR_NAMES,
     get_env_value,
 )
 from shortcut_builder import (
@@ -202,7 +207,21 @@ class SteamGridDBClient:
 
     def fetch_best_artwork(self, game_id: int, art_type: str) -> dict | None:
         request = ARTWORK_REQUESTS[art_type]
-        payload = self._request_json(request["endpoint"].format(game_id=game_id), request["params"])
+        if "styles" not in request["params"]:
+            return self._best_of(self._request_json(request["endpoint"].format(game_id=game_id), request["params"]))
+        for style in ARTWORK_STYLE_PREFERENCE:
+            params = dict(request["params"])
+            if style == "official":
+                params.pop("styles", None)
+            else:
+                params["styles"] = style
+            best = self._best_of(self._request_json(request["endpoint"].format(game_id=game_id), params))
+            if best:
+                return best
+        return None
+
+    @staticmethod
+    def _best_of(payload: dict | None) -> dict | None:
         if not payload:
             return None
         data = payload.get("data", [])
@@ -274,7 +293,31 @@ def _existing_artwork(grid_dir: Path, unsigned_appid: int, art_type: str) -> Pat
     return matches[0] if matches else None
 
 
-def download_artwork_for_shortcut(shortcut: dict, grid_dir: Path, client: SteamGridDBClient, logger) -> ArtworkResult:
+def is_tool_or_emulator_shortcut(shortcut: dict) -> bool:
+    app_name = str(shortcut.get("AppName", "")).strip()
+    if app_name in TOOL_OR_EMULATOR_NAMES:
+        return True
+
+    exe_path = normalize_posix_path(get_shortcut_exe_value(shortcut))
+    if not exe_path:
+        return False
+    path = Path(exe_path)
+    if path.suffix.lower() in TOOL_OR_EMULATOR_EXE_SUFFIXES:
+        return True
+
+    parts_pattern = "|".join(re.escape(part) for part in sorted(TOOL_OR_EMULATOR_EXE_PARTS, key=len, reverse=True))
+    stem = path.stem.lower()
+    if re.search(rf"\b(?:{parts_pattern})\b", stem):
+        return True
+    for parent in path.parents:
+        if re.search(rf"\b(?:{parts_pattern})\b", parent.name.lower()):
+            return True
+    return False
+
+
+def download_artwork_for_shortcut(
+    shortcut: dict, grid_dir: Path, client: SteamGridDBClient, logger, refresh: bool = False
+) -> ArtworkResult:
     result = ArtworkResult()
     app_name = str(shortcut.get("AppName", "")).strip()
     if not app_name:
@@ -282,11 +325,16 @@ def download_artwork_for_shortcut(shortcut: dict, grid_dir: Path, client: SteamG
         result.skipped += 1
         return result
 
+    if is_tool_or_emulator_shortcut(shortcut):
+        logger.info("Skipping artwork for tool/emulator shortcut %s", app_name)
+        result.skipped += len(ARTWORK_REQUESTS)
+        return result
+
     unsigned_appid = get_unsigned_id(int(shortcut.get("appid", 0)))
     existing_icon = _existing_artwork(grid_dir, unsigned_appid, "icon")
     all_present = all(_existing_artwork(grid_dir, unsigned_appid, art_type) is not None for art_type in ARTWORK_REQUESTS)
 
-    if all_present and existing_icon:
+    if not refresh and all_present and existing_icon:
         shortcut["icon"] = normalize_posix_path(str(existing_icon))
         result.skipped += len(ARTWORK_REQUESTS)
         logger.info("Artwork already present for %s", app_name)
@@ -306,7 +354,7 @@ def download_artwork_for_shortcut(shortcut: dict, grid_dir: Path, client: SteamG
 
     for art_type in ARTWORK_REQUESTS:
         existing = _existing_artwork(grid_dir, unsigned_appid, art_type)
-        if existing is not None:
+        if existing is not None and not refresh:
             result.skipped += 1
             if art_type == "icon" and not shortcut.get("icon"):
                 shortcut["icon"] = normalize_posix_path(str(existing))
@@ -319,6 +367,8 @@ def download_artwork_for_shortcut(shortcut: dict, grid_dir: Path, client: SteamG
             continue
 
         extension = _detect_extension(str(art["url"]))
+        if art_type == "horizontal":
+            extension = extension.lstrip(".")
         filename = ARTWORK_REQUESTS[art_type]["filename"].format(appid=unsigned_appid, ext=extension)
         destination = grid_dir / filename
 
@@ -332,10 +382,17 @@ def download_artwork_for_shortcut(shortcut: dict, grid_dir: Path, client: SteamG
             result.failures += 1
             logger.error("Failed to download %s artwork for %s", art_type, app_name)
 
+    if not shortcut.get("icon"):
+        existing_icon = _existing_artwork(grid_dir, unsigned_appid, "icon")
+        if existing_icon is not None:
+            shortcut["icon"] = normalize_posix_path(str(existing_icon))
+
     return result
 
 
-def download_artwork_for_shortcuts(shortcuts: dict[str, dict], grid_dir: Path, api_key: str, logger) -> ArtworkResult:
+def download_artwork_for_shortcuts(
+    shortcuts: dict[str, dict], grid_dir: Path, api_key: str, logger, refresh: bool = False
+) -> ArtworkResult:
     with SteamGridDBClient(api_key, logger) as client:
         logger.info("Using SteamGridDB API key %s", _mask_api_key(api_key))
         client.validate_api_key()
@@ -343,7 +400,7 @@ def download_artwork_for_shortcuts(shortcuts: dict[str, dict], grid_dir: Path, a
         grid_dir.mkdir(parents=True, exist_ok=True)
 
         for shortcut in shortcuts.values():
-            result = download_artwork_for_shortcut(shortcut, grid_dir, client, logger)
+            result = download_artwork_for_shortcut(shortcut, grid_dir, client, logger, refresh=refresh)
             total.downloaded += result.downloaded
             total.skipped += result.skipped
             total.failures += result.failures

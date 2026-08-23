@@ -352,12 +352,15 @@ API_KEY_ENV_NAMES = ("STEAMGRIDDB_API_KEY",)
 ARTWORK_REQUEST_DELAY_SECONDS = 0.5
 ARTWORK_MAX_RETRIES = 3
 
+# Preferred artwork styles, tried in order (first non-empty result wins)
+ARTWORK_STYLE_PREFERENCE = ("official", "alternate")
+
 ARTWORK_REQUESTS = {
     "portrait": {
         "endpoint": "/grids/game/{game_id}",
         "params": {
             "dimensions": "600x900",
-            "styles": "alternate",
+            "styles": "official",
             "types": "static",
             "nsfw": "false",
         },
@@ -367,11 +370,11 @@ ARTWORK_REQUESTS = {
         "endpoint": "/grids/game/{game_id}",
         "params": {
             "dimensions": "920x430",
-            "styles": "alternate",
+            "styles": "official",
             "types": "static",
             "nsfw": "false",
         },
-        "filename": "{appid}{ext}",
+        "filename": "{appid}.{ext}",
     },
     "hero": {
         "endpoint": "/heroes/game/{game_id}",
@@ -398,6 +401,61 @@ ARTWORK_REQUESTS = {
         },
         "filename": "{appid}_icon{ext}",
     },
+}
+
+# Absolute-path system root parts that are never meaningful game identifiers
+# (pollute search terms when a game lives under a mount such as
+# /run/media/system/Games_Data/<Game>/<exe>)
+SYSTEM_PATH_PARTS = {
+    "run",
+    "media",
+    "system",
+    "games_data",
+    "t",
+    "home",
+    "var",
+    "usr",
+    "mnt",
+    "opt",
+    "bin",
+    "sbin",
+    "boot",
+    "dev",
+    "etc",
+    "lib",
+    "lib64",
+    "proc",
+    "root",
+    "srv",
+    "sys",
+    "tmp",
+    "data",
+    "storage",
+}
+
+# Shortcut names / exe markers for tools, emulators and AppImages that must not
+# get artwork, renames or grid files.
+TOOL_OR_EMULATOR_NAMES = {
+    "Ascendara.AppImage",
+    "Linux-Yuzu",
+    "Eden-Linux",
+    "Switch Citron",
+}
+
+TOOL_OR_EMULATOR_EXE_SUFFIXES = {
+    ".appimage",
+}
+
+TOOL_OR_EMULATOR_EXE_PARTS = {
+    "ascendara",
+    "citron",
+    "eden",
+    "dolphin",
+    "ryujinx",
+    "sudachi",
+    "cemu",
+    "suyu",
+    "yuzu",
 }
 
 DUMMY_SHORTCUT_NAME = "Steam Game Manager Validation"

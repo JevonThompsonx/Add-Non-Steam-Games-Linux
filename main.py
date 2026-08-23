@@ -10,9 +10,10 @@ from pathlib import Path
 from artwork_manager import SteamGridDBClient, cleanup_downloaded_artwork, download_artwork_for_shortcuts, resolve_api_key
 from config import LOG_FILE_NAME, MIN_PYTHON, get_env_value
 from fixer import diagnose_shortcuts, fix_shortcuts_interactively
+from game_manifest import MANIFEST_FILENAME, GameManifest
 from game_scanner import DiscoveredGame, discover_games
 from logger_setup import setup_logging
-from shortcut_builder import build_shortcut, get_shortcut_exe_value, normalize_lookup_text, normalized_exe_identity
+from shortcut_builder import build_shortcut, build_shortcut_with_appid, get_shortcut_exe_value, normalize_lookup_text, normalized_exe_identity, similarity_score
 from steam_paths import (
     SteamUser,
     find_steam_install_path,
@@ -111,11 +112,11 @@ def validate_user_artwork_target(user: SteamUser, logger) -> bool:
     return validate_writable_directory(user.grid_dir, f"Steam artwork directory for user {user.user_id}", logger, create=True)
 
 
-def download_and_persist_artwork(user: SteamUser, shortcuts_map: dict[str, dict], api_key: str, logger) -> int:
+def download_and_persist_artwork(user: SteamUser, shortcuts_map: dict[str, dict], api_key: str, logger, refresh: bool = False) -> int:
     if not validate_user_artwork_target(user, logger):
         return 0
 
-    result = download_artwork_for_shortcuts(shortcuts_map, user.grid_dir, api_key, logger)
+    result = download_artwork_for_shortcuts(shortcuts_map, user.grid_dir, api_key, logger, refresh=refresh)
     if write_user_shortcuts(user, shortcuts_map, logger):
         print(
             f"Artwork for user {user.user_id}: {result.downloaded} downloaded, "
@@ -369,6 +370,33 @@ def intersection_of_sets(values: list[set[str]]) -> set[str]:
     return result
 
 
+def cleanup_missing_games(selected_users: list[SteamUser], logger) -> int:
+    per_user_shortcuts: dict[str, dict[str, dict]] = {}
+    manifests_per_user: dict[str, GameManifest] = {}
+    for user in selected_users:
+        data = load_shortcuts_safe(user.shortcuts_path, logger, f"user {user.user_id}")
+        per_user_shortcuts[user.user_id] = data.get("shortcuts", {})
+        manifests_per_user[user.user_id] = _load_manifest_for_user(user)
+
+    total_removed = 0
+    for user in selected_users:
+        prev_count = len(per_user_shortcuts[user.user_id])
+
+        total_removed += check_and_handle_missing_games(
+            [user], per_user_shortcuts, manifests_per_user, logger,
+        )
+
+        shortcuts_map = per_user_shortcuts.get(user.user_id, {})
+        if len(shortcuts_map) < prev_count:
+            if write_user_shortcuts(user, reindex_shortcuts(shortcuts_map), logger):
+                removed_now = prev_count - len(shortcuts_map)
+                print(f"Removed {removed_now} missing game(s) for user {user.user_id}.")
+        else:
+            print(f"No missing games found for user {user.user_id}.")
+
+    return total_removed
+
+
 def print_menu(steam_path: Path, selected_users: list[SteamUser], logger) -> None:
     counts = [count_shortcuts_for_user(user, logger) for user in selected_users]
     shortcut_display = str(counts[0]) if len(selected_users) == 1 else f"{sum(counts)} total across {len(selected_users)} users"
@@ -384,6 +412,7 @@ def print_menu(steam_path: Path, selected_users: list[SteamUser], logger) -> Non
     print("[3] Download artwork for all shortcuts (SteamGridDB)")
     print("[4] Full run (fix -> add -> artwork)")
     print("[5] List all current non-Steam shortcuts")
+    print("[6] Check for missing games and remove them")
     print("[0] Exit")
 
 
@@ -467,6 +496,156 @@ def list_shortcuts(selected_users: list[SteamUser], logger) -> None:
             continue
         for index, shortcut in sorted(shortcuts.items(), key=lambda item: int(str(item[0]))):
             print(f"  [{index}] {shortcut.get('AppName', 'Unknown')} -> {get_shortcut_exe_value(shortcut)}")
+
+
+def _apply_shortcuts(
+    shortcuts_map: dict[str, dict],
+    existing_set: set[str],
+    relocated_shortcuts: list[tuple],
+    chosen_games: list[DiscoveredGame],
+    manifest: GameManifest,
+    logger,
+    user_id: str,
+) -> int:
+    added_here = 0
+
+    for relo_entry, match, app_name, original_appid, icon_path in relocated_shortcuts:
+        identity = normalized_exe_identity(str(match.exe_path))
+        if identity in existing_set:
+            continue
+        new_shortcut = build_shortcut_with_appid(app_name, str(match.exe_path), original_appid, icon_path)
+        idx = str(len(shortcuts_map))
+        shortcuts_map[idx] = new_shortcut
+        existing_set.add(identity)
+        added_here += 1
+        manifest.add_or_update(app_name, str(match.exe_path), original_appid, icon_path, "active")
+        logger.info("Re-added relocated '%s' for user %s with preserved appid %s", app_name, user_id, original_appid)
+
+    for game in chosen_games:
+        identity = normalized_exe_identity(str(game.exe_path))
+        if identity in existing_set:
+            continue
+        shortcut = build_shortcut(game.app_name, str(game.exe_path))
+        idx = str(len(shortcuts_map))
+        shortcuts_map[idx] = shortcut
+        existing_set.add(identity)
+        added_here += 1
+        manifest.add_or_update(
+            game.app_name, str(game.exe_path), int(shortcut["appid"]),
+            icon_path=str(shortcut.get("icon", "")), status="active",
+        )
+        logger.info("Queued new shortcut '%s' for user %s", game.app_name, user_id)
+
+    return added_here
+
+
+def _load_manifest_for_user(user: SteamUser) -> GameManifest:
+    manifest_path = user.shortcuts_path.with_name(MANIFEST_FILENAME)
+    return GameManifest(manifest_path)
+
+
+def check_and_handle_missing_games(
+    selected_users: list[SteamUser],
+    shortcuts_per_user: dict[str, dict[str, dict]],
+    manifests_per_user: dict[str, GameManifest],
+    logger,
+) -> int:
+    total_removed = 0
+    for user in selected_users:
+        manifest = manifests_per_user.get(user.user_id)
+        if manifest is None:
+            manifest = _load_manifest_for_user(user)
+            manifests_per_user[user.user_id] = manifest
+        shortcuts_map = shortcuts_per_user.get(user.user_id, {})
+        active = manifest.get_active_entries()
+        removals: list[str] = []
+
+        for entry in active:
+            exe_path = str(entry.get("exe_path", ""))
+            if not exe_path:
+                continue
+            exe_path_obj = Path(exe_path)
+            parent = exe_path_obj.parent
+            if not parent.exists():
+                logger.info(
+                    "Parent dir %s for '%s' not found (drive unmounted?); skipping",
+                    parent, entry.get("app_name", "?"),
+                )
+                continue
+            if exe_path_obj.exists():
+                continue
+
+            app_name = str(entry.get("app_name", ""))
+            appid = int(entry.get("appid", 0))
+
+            to_remove: list[str] = [
+                idx for idx, sh in shortcuts_map.items()
+                if normalized_exe_identity(sh) == exe_path
+                or int(sh.get("appid", 0)) == appid
+            ]
+
+            if not to_remove:
+                logger.info(
+                    "Game '%s' (exe: %s) not found in shortcuts; updating manifest only",
+                    app_name, exe_path,
+                )
+                manifest.set_status(exe_path, "removed")
+                continue
+
+            for idx in to_remove:
+                logger.info("Removing shortcut %s ('%s') — exe not found", idx, app_name)
+                shortcuts_map.pop(idx, None)
+                removals.append(exe_path)
+                total_removed += 1
+
+            if not manifest.set_status(exe_path, "removed"):
+                logger.warning("Could not update manifest status for '%s' (exe: %s)", app_name, exe_path)
+
+        if removals:
+            shortcuts_per_user[user.user_id] = reindex_shortcuts(shortcuts_map)
+
+    return total_removed
+
+
+def prompt_relocation_match(
+    manifest_entry: dict,
+    candidates: list[DiscoveredGame],
+    logger,
+) -> DiscoveredGame | None:
+    app_name = str(manifest_entry.get("app_name", ""))
+    old_path = str(manifest_entry.get("exe_path", ""))
+    last_seen = str(manifest_entry.get("last_seen", "unknown"))
+
+    matches: list[tuple[float, DiscoveredGame]] = []
+    for candidate in candidates:
+        score = similarity_score(app_name, candidate.app_name)
+        if score >= 0.90:
+            matches.append((score, candidate))
+            continue
+        candidate_stem = candidate.exe_path.stem.lower()
+        old_stem = Path(old_path).stem.lower()
+        if candidate_stem and old_stem and candidate_stem == old_stem:
+            matches.append((0.91, candidate))
+            continue
+
+    if not matches:
+        return None
+
+    matches.sort(key=lambda item: item[0], reverse=True)
+
+    print(f"\nPreviously removed game '{app_name}' found at new location:")
+    print(f"  Old path:   {old_path}")
+    print(f"  Last seen:  {last_seen}")
+    for score, candidate in matches:
+        print(f"  Candidate:  {candidate.app_name} -> {candidate.exe_path} (match: {score:.0%})")
+
+    try:
+        response = input("Re-add this game with the original appid? [y/N]: ").strip().lower()
+    except EOFError:
+        return None
+    if response in ("y", "yes"):
+        return matches[0][1]
+    return None
 
 
 def select_games_to_add(candidates: list[DiscoveredGame]) -> list[DiscoveredGame]:
@@ -579,29 +758,50 @@ def scan_and_add_games(steam_path: Path, selected_users: list[SteamUser], logger
         logger,
         existing_app_names=intersection_of_sets(existing_app_name_sets),
     )
+
+    manifests_per_user: dict[str, GameManifest] = {}
+    for user in selected_users:
+        manifests_per_user[user.user_id] = _load_manifest_for_user(user)
+
+    relocated_exe_paths: set[str] = set()
+    relocated_shortcuts: list[dict] = []
+    combined_removed_entries: list[dict] = []
+    seen_manifest_paths: set[str] = set()
+    for user in selected_users:
+        manifest = manifests_per_user[user.user_id]
+        for entry in manifest.get_removed_entries():
+            exe_path = str(entry.get("exe_path", ""))
+            if not exe_path or exe_path in seen_manifest_paths:
+                continue
+            seen_manifest_paths.add(exe_path)
+            combined_removed_entries.append(entry)
+
+    for entry in combined_removed_entries:
+        match = prompt_relocation_match(entry, candidates, logger)
+        if match is not None:
+            identity = normalized_exe_identity(str(match.exe_path))
+            relocated_exe_paths.add(identity)
+            app_name = str(entry.get("app_name", ""))
+            original_appid = int(entry.get("appid", 0))
+            icon_path = str(entry.get("icon_path", ""))
+            relocated_shortcuts.append((entry, match, app_name, original_appid, icon_path))
+
+    candidates = [c for c in candidates if normalized_exe_identity(str(c.exe_path)) not in relocated_exe_paths]
+
     chosen_games = select_games_to_add(candidates)
-    if not chosen_games:
-        print("No games selected.")
-        return 0
 
     total_added = 0
     for user in selected_users:
+        manifest = manifests_per_user[user.user_id]
         data = load_shortcuts_safe(user.shortcuts_path, logger, f"user {user.user_id}")
         shortcuts_map = data.get("shortcuts", {})
         existing_for_user = collect_existing_exe_paths(data)
-        combined = list(shortcuts_map.values())
-        added_here = 0
+        added_here = _apply_shortcuts(
+            shortcuts_map, existing_for_user, relocated_shortcuts, chosen_games,
+            manifest, logger, user.user_id,
+        )
 
-        for game in chosen_games:
-            identity = normalized_exe_identity(str(game.exe_path))
-            if identity in existing_for_user:
-                continue
-            combined.append(build_shortcut(game.app_name, str(game.exe_path)))
-            existing_for_user.add(identity)
-            added_here += 1
-            logger.info("Queued new shortcut '%s' for user %s", game.app_name, user.user_id)
-
-        if added_here and write_user_shortcuts(user, reindex_shortcuts(combined), logger):
+        if added_here and write_user_shortcuts(user, reindex_shortcuts(list(shortcuts_map.values())), logger):
             total_added += added_here
             print(f"Added {added_here} game(s) for user {user.user_id}.")
         elif added_here == 0:
@@ -610,7 +810,7 @@ def scan_and_add_games(steam_path: Path, selected_users: list[SteamUser], logger
     return total_added
 
 
-def download_all_artwork(selected_users: list[SteamUser], logger) -> int:
+def download_all_artwork(selected_users: list[SteamUser], logger, refresh: bool = False) -> int:
     api_key = resolve_api_key(prompt_if_missing=True)
     if not api_key:
         print("A SteamGridDB API key is required to download artwork.")
@@ -625,7 +825,7 @@ def download_all_artwork(selected_users: list[SteamUser], logger) -> int:
             continue
 
         try:
-            total_downloaded += download_and_persist_artwork(user, shortcuts_map, api_key, logger)
+            total_downloaded += download_and_persist_artwork(user, shortcuts_map, api_key, logger, refresh=refresh)
         except RuntimeError as error:
             print(str(error))
             logger.error("Artwork download aborted: %s", error)
@@ -638,6 +838,7 @@ def full_run(steam_path: Path, selected_users: list[SteamUser], logger) -> None:
     total_removed = 0
     total_added = 0
     per_user_shortcuts: dict[str, dict[str, dict]] = {}
+    manifests_per_user: dict[str, GameManifest] = {}
 
     for user in selected_users:
         data = load_shortcuts_safe(user.shortcuts_path, logger, f"user {user.user_id}")
@@ -645,6 +846,12 @@ def full_run(steam_path: Path, selected_users: list[SteamUser], logger) -> None:
         total_fixed += result.fixed_count
         total_removed += result.removed_count
         per_user_shortcuts[user.user_id] = result.shortcuts
+        manifests_per_user[user.user_id] = _load_manifest_for_user(user)
+
+    missing_removed = check_and_handle_missing_games(
+        selected_users, per_user_shortcuts, manifests_per_user, logger,
+    )
+    total_removed += missing_removed
 
     existing_sets = [
         {normalized_exe_identity(shortcut) for shortcut in shortcuts.values() if normalized_exe_identity(shortcut)}
@@ -658,29 +865,49 @@ def full_run(steam_path: Path, selected_users: list[SteamUser], logger) -> None:
         logger,
         existing_app_names=intersection_of_sets(existing_app_name_sets),
     )
+
+    relocated_exe_paths: set[str] = set()
+    relocated_shortcuts: list[tuple] = []
+    combined_removed_entries: list[dict] = []
+    seen_manifest_paths: set[str] = set()
+    for user in selected_users:
+        manifest = manifests_per_user[user.user_id]
+        for entry in manifest.get_removed_entries():
+            exe_path = str(entry.get("exe_path", ""))
+            if not exe_path or exe_path in seen_manifest_paths:
+                continue
+            seen_manifest_paths.add(exe_path)
+            combined_removed_entries.append(entry)
+
+    for entry in combined_removed_entries:
+        match = prompt_relocation_match(entry, candidates, logger)
+        if match is not None:
+            identity = normalized_exe_identity(str(match.exe_path))
+            relocated_exe_paths.add(identity)
+            app_name = str(entry.get("app_name", ""))
+            original_appid = int(entry.get("appid", 0))
+            icon_path = str(entry.get("icon_path", ""))
+            relocated_shortcuts.append((entry, match, app_name, original_appid, icon_path))
+
+    candidates = [c for c in candidates if normalized_exe_identity(str(c.exe_path)) not in relocated_exe_paths]
     chosen_games = select_games_to_add(candidates)
 
     for user in selected_users:
+        manifest = manifests_per_user[user.user_id]
         shortcuts_map = per_user_shortcuts[user.user_id]
         existing = {normalized_exe_identity(shortcut) for shortcut in shortcuts_map.values() if normalized_exe_identity(shortcut)}
-        combined = list(shortcuts_map.values())
-        added_here = 0
-        for game in chosen_games:
-            identity = normalized_exe_identity(str(game.exe_path))
-            if identity in existing:
-                continue
-            combined.append(build_shortcut(game.app_name, str(game.exe_path)))
-            existing.add(identity)
-            added_here += 1
-            logger.info("Queued '%s' for user %s during full run", game.app_name, user.user_id)
-        per_user_shortcuts[user.user_id] = reindex_shortcuts(combined)
+        added_here = _apply_shortcuts(
+            shortcuts_map, existing, relocated_shortcuts, chosen_games,
+            manifest, logger, user.user_id,
+        )
+        per_user_shortcuts[user.user_id] = reindex_shortcuts(list(shortcuts_map.values()))
         total_added += added_here
 
-    if not chosen_games and not total_fixed and not total_removed:
+    if not chosen_games and not total_fixed and not total_removed and not missing_removed and not relocated_shortcuts:
         print("No changes needed. Skipping artwork download.")
         return
 
-    if chosen_games:
+    if chosen_games or relocated_shortcuts:
         api_key = resolve_api_key(prompt_if_missing=True)
     else:
         api_key = resolve_api_key(prompt_if_missing=False)
@@ -688,16 +915,18 @@ def full_run(steam_path: Path, selected_users: list[SteamUser], logger) -> None:
     total_art = 0
     for user in selected_users:
         shortcuts_map = per_user_shortcuts[user.user_id]
-        if api_key:
-            try:
-                total_art += download_and_persist_artwork(user, shortcuts_map, api_key, logger)
-                continue
-            except RuntimeError as error:
-                print(str(error))
-                logger.error("Artwork download aborted during full run for user %s: %s", user.user_id, error)
-
-        if write_user_shortcuts(user, shortcuts_map, logger):
+        if not api_key:
+            if write_user_shortcuts(user, shortcuts_map, logger):
+                logger.info("Written shortcuts without artwork for user %s", user.user_id)
             continue
+
+        try:
+            total_art += download_and_persist_artwork(user, shortcuts_map, api_key, logger)
+        except RuntimeError as error:
+            print(str(error))
+            logger.error("Artwork download aborted for user %s: %s", user.user_id, error)
+            if write_user_shortcuts(user, shortcuts_map, logger):
+                logger.info("Written shortcuts for user %s despite artwork failure", user.user_id)
 
     if not api_key:
         print("Skipping artwork because no SteamGridDB API key was provided.")
@@ -786,6 +1015,11 @@ def main() -> int:
                 continue
             if choice == "5":
                 list_shortcuts(selected_users, logger)
+                continue
+            if choice == "6":
+                removed = cleanup_missing_games(selected_users, logger)
+                print(f"Removed {removed} missing game shortcut(s).")
+                print("Start Steam to see your changes.")
                 continue
 
             print("Please choose one of the listed options.")

@@ -19,17 +19,8 @@ from game_scanner import discover_games, _is_game_executable
 from main import list_shortcuts
 from shortcut_builder import build_shortcut, clean_game_name, get_unsigned_id, is_concrete_exe_path, normalize_posix_path
 from steam_paths import SteamUser, list_steam_users
+from tests.test_helpers import make_executable
 from vdf_manager import backup_shortcuts, load_shortcuts, reindex_shortcuts, verify_persisted_shortcuts, write_shortcuts
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _make_executable(path: Path) -> None:
-    """Set executable bits on a file (simulates a real Linux binary)."""
-    current = path.stat().st_mode
-    path.chmod(current | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
 # ---------------------------------------------------------------------------
@@ -186,7 +177,7 @@ class GameScannerTests(unittest.TestCase):
             game_dir.mkdir(parents=True)
             exe = game_dir / "hollow_knight"
             exe.write_bytes(b"stub")
-            _make_executable(exe)
+            make_executable(exe)
 
             original_known_dirs = game_scanner.KNOWN_GAME_DIRS
             try:
@@ -210,7 +201,7 @@ class GameScannerTests(unittest.TestCase):
             game_dir.mkdir(parents=True)
             exe = game_dir / "disco_elysium"
             exe.write_bytes(b"\x7fELF" + b"\x00" * 60)  # ELF magic
-            _make_executable(exe)
+            make_executable(exe)
 
             original_known_dirs = game_scanner.KNOWN_GAME_DIRS
             try:
@@ -260,7 +251,7 @@ class GameScannerTests(unittest.TestCase):
             # Write a file without executable bits and no .exe extension
             not_exe = game_dir / "somegame"
             not_exe.write_bytes(b"\x7fELF" + b"\x00" * 60)
-            # Do NOT call _make_executable — no execute bits
+            # Do NOT call make_executable — no execute bits
 
             original_known_dirs = game_scanner.KNOWN_GAME_DIRS
             try:
@@ -583,13 +574,25 @@ class EnvSetupTests(unittest.TestCase):
     def test_env_check_missing_file_shows_helpful_message(self) -> None:
         """When no .env file exists, check_env_setup should print a helpful message."""
         import logging
-        from main import check_env_setup
+        import main as main_mod
 
         import io
         from contextlib import redirect_stdout
-        output = io.StringIO()
-        with redirect_stdout(output):
-            check_env_setup(logging.getLogger("test"))
+
+        env_path = main_mod.Path(main_mod.__file__).resolve().parent / ".env"
+        hidden_path = env_path.with_name(".env.test-hidden")
+        hidden_path.unlink(missing_ok=True)
+        had_env = env_path.exists()
+        if had_env:
+            env_path.rename(hidden_path)
+
+        try:
+            output = io.StringIO()
+            with redirect_stdout(output):
+                main_mod.check_env_setup(logging.getLogger("test"))
+        finally:
+            if had_env:
+                hidden_path.rename(env_path)
 
         # Should reference .env.example since it exists in the project dir
         result = output.getvalue()

@@ -7,7 +7,7 @@ import struct
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from config import GENERIC_CONTAINER_DIRS, REQUIRED_SHORTCUT_DEFAULTS
+from config import GENERIC_CONTAINER_DIRS, REQUIRED_SHORTCUT_DEFAULTS, SYSTEM_PATH_PARTS
 
 RELEASE_TAG_PATTERNS = [
     r"-gog$",
@@ -113,6 +113,76 @@ MANUAL_TITLE_ALIASES = {
     "ys i": ["Ys I: Ancient Ys Vanished"],
     "ys ii": ["Ys II: Ancient Ys Vanished – The Final Chapter"],
 }
+
+# Curated official titles keyed by normalize_lookup_text(app_name). Checked
+# BEFORE MANUAL_TITLE_ALIASES in clean_game_name() so every shortcut resolves to
+# its exact official/SGDB title. Covers all game shortcuts on this system;
+# tool/emulator shortcuts and entry "Octopath Traveler 0" (Citron launcher) are
+# intentionally absent.
+OFFICIAL_TITLE_ALIASES: dict[str, str] = {
+    "alabaster dawn": "Alabaster Dawn",
+    "card en ciel": "Card-en-Ciel",
+    "cuphead": "Cuphead",
+    "danganronpa v3 killing harmony": "Danganronpa V3: Killing Harmony",
+    "deltarune": "DELTARUNE",
+    "disgaea 7 vows of the virtueless": "Disgaea 7: Vows of the Virtueless",
+    "dispatch": "Dispatch",
+    "eiyuden chronicle rising": "Eiyuden Chronicle: Rising",
+    "esoteric ebb": "Esoteric Ebb",
+    "etrian odyssey": "Etrian Odyssey",
+    "etrian odyssey 2": "Etrian Odyssey II",
+    "etrian odyssey 3": "Etrian Odyssey III",
+    "rune factory guardians of azuma": "Rune Factory: Guardians of Azuma",
+    "final fantasy iii": "FINAL FANTASY III",
+    "final fantasy x x 2 hd remaster": "Final Fantasy X/X-2 HD Remaster",
+    "furi": "Furi",
+    "ghost trick phantom detective": "Ghost Trick: Phantom Detective",
+    "haste": "HASTE",
+    "hollow knight": "Hollow Knight",
+    "hollow knight silksong": "Hollow Knight: Silksong",
+    "jedi survivor": "STAR WARS Jedi: Survivor",
+    "lossless scaling": "Lossless Scaling",
+    "marvel cosmic invasion": "MARVEL Cosmic Invasion",
+    "crypt of the necrodancer": "Crypt of the NecroDancer",
+    "nine sols": "Nine Sols",
+    "octopath traveler": "OCTOPATH TRAVELER",
+    "of ash and steel": "Of Ash and Steel",
+    "ogu and the secret forest": "Ogu and the Secret Forest",
+    "peak": "PEAK",
+    "portal": "Portal",
+    "portal 2": "Portal 2",
+    "pragmata": "PRAGMATA",
+    "schedule i": "Schedule I",
+    "slime rancher": "Slime Rancher",
+    "trails beyond the horizon": "The Legend of Heroes: Trails beyond the Horizon",
+    "tactics ogre reborn": "Tactics Ogre: Reborn",
+    "tales of xillia remastered": "Tales of Xillia Remastered",
+    "the great ace attorney chronicles": "The Great Ace Attorney Chronicles",
+    "the binding of isaac repentance": "The Binding of Isaac: Repentance",
+    "the last of us": "The Last of Us Part I",
+    "unbeatable": "UNBEATABLE",
+    "hades": "Hades",
+    "dragon marked for death": "Dragon Marked for Death",
+    "elden ring": "Elden Ring",
+    "elden ring nightreign": "ELDEN RING NIGHTREIGN",
+    "fez": "FEZ",
+    "it takes two": "It Takes Two",
+    "octopath traveler ii": "OCTOPATH TRAVELER II",
+    "tales of arise": "Tales of Arise",
+    "the witcher 3 wild hunt": "The Witcher 3: Wild Hunt",
+    "beastieball": "Beastieball",
+    "dragon quest i ii hd 2d remake": "Dragon Quest I & II HD-2D Remake",
+    "spiritfall": "Spiritfall",
+    "mega man battle network legacy vol 2": "Mega Man Battle Network Legacy Collection Vol. 2",
+    "absolum": "Absolum",
+    "risk of rain 2": "Risk of Rain 2",
+    "flowstone saga": "Flowstone Saga",
+    "split fiction": "Split Fiction",
+}
+
+
+def official_title_for(app_name: str) -> str | None:
+    return OFFICIAL_TITLE_ALIASES.get(normalize_lookup_text(app_name))
 
 
 def normalize_lookup_text(value: str) -> str:
@@ -231,6 +301,9 @@ def clean_game_name(folder_name: str) -> str:
     name = re.sub(r"\s*[:]\s*", ": ", name)
     name = re.sub(r"\s+", " ", name).strip(" -_.")
     normalized_lookup = normalize_lookup_text(name)
+    official_title = OFFICIAL_TITLE_ALIASES.get(normalized_lookup)
+    if official_title:
+        return official_title
     manual_aliases = MANUAL_TITLE_ALIASES.get(normalized_lookup)
     if manual_aliases:
         return manual_aliases[0]
@@ -268,6 +341,8 @@ def build_search_aliases(app_name: str, exe_path: str = "", start_dir: str = "")
             if not parent.name:
                 continue
             if parent.name.lower() in GENERIC_CONTAINER_DIRS:
+                continue
+            if parent.name.lower() in SYSTEM_PATH_PARTS:
                 continue
             add(parent.name)
 
@@ -378,6 +453,12 @@ def build_shortcut(app_name: str, exe_path: str, icon_path: str = "", launch_opt
     shortcut.update(REQUIRED_SHORTCUT_DEFAULTS)
     if launch_options:
         shortcut["LaunchOptions"] = launch_options
+    return shortcut
+
+
+def build_shortcut_with_appid(app_name: str, exe_path: str, original_appid: int, icon_path: str = "", launch_options: str = "") -> dict:
+    shortcut = build_shortcut(app_name, exe_path, icon_path, launch_options)
+    shortcut["appid"] = int(original_appid)
     return shortcut
 
 

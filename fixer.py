@@ -13,10 +13,12 @@ from shortcut_builder import (
     is_probably_invalid_app_name,
     normalize_shortcut,
     normalized_exe_identity,
+    official_title_for,
     quote_posix_path,
     shortcut_completeness_score,
     unquote_posix_path,
 )
+from artwork_manager import is_tool_or_emulator_shortcut
 
 
 @dataclass(slots=True)
@@ -66,6 +68,13 @@ def diagnose_shortcuts(shortcuts_map: dict[str, dict]) -> dict[str, list[str]]:
 
         if is_probably_invalid_app_name(app_name):
             shortcut_issues.append("AppName is empty or malformed")
+
+        if (
+            not is_tool_or_emulator_shortcut(shortcut)
+            and official_title_for(app_name)
+            and official_title_for(app_name) != app_name
+        ):
+            shortcut_issues.append("AppName not official title")
 
         missing_fields = [
             f for f in REQUIRED_SHORTCUT_DEFAULTS
@@ -216,6 +225,35 @@ def fix_shortcuts_interactively(shortcuts_map: dict[str, dict], logger) -> FixRe
         else:
             logger.info("Shortcut index %s already matched the normalization rules", index)
             result.skipped_count += 1
+
+    result.shortcuts = working
+    return result
+
+
+def fix_names_noninteractive(shortcuts_map: dict[str, dict], logger) -> FixResult:
+    working = {index: dict(shortcut) for index, shortcut in shortcuts_map.items()}
+    result = FixResult(shortcuts=working)
+
+    for index, shortcut in _ordered_shortcuts(working):
+        if is_tool_or_emulator_shortcut(shortcut):
+            continue
+        app_name = str(shortcut.get("AppName", "")).strip()
+        official_title = official_title_for(app_name)
+        if not official_title or official_title == app_name:
+            continue
+
+        normalized = normalize_shortcut(shortcut)
+        if normalized == shortcut:
+            continue
+        if int(normalized.get("appid", 0)) != int(shortcut.get("appid", 0)):
+            logger.error("Refusing rename for index %s: appid would change", index)
+            continue
+
+        working[index] = normalized
+        result.fixed_count += 1
+        result.changed = True
+        result.touched_indices.add(index)
+        logger.info("Renamed index %s '%s' -> '%s' (appid %s preserved)", index, app_name, normalized.get("AppName"), normalized.get("appid"))
 
     result.shortcuts = working
     return result
