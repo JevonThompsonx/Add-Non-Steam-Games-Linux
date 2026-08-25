@@ -229,8 +229,42 @@ class SteamGridDBClient:
             return None
         return sorted(data, key=lambda item: item.get("score", 0), reverse=True)[0]
 
+    # SSRF protection: only allow https to known-good artwork domains
+    _ALLOWED_SCHEMES = {"https"}
+    _ALLOWED_HOST_SUFFIXES = (
+        "steamgriddb.com",
+        "cdn.akamai.steamstatic.com",
+        "cdn.cloudflare.steamstatic.com",
+    )
+
+    def _is_safe_download_url(self, url: str) -> bool:
+        """SSRF guard: validate URL scheme + host before fetch."""
+        from urllib.parse import urlparse
+
+        try:
+            parsed = urlparse(url)
+        except (ValueError, TypeError):
+            return False
+
+        if parsed.scheme not in self._ALLOWED_SCHEMES:
+            return False
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return False
+        # Reject private/loopback/link-local
+        if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1"):
+            return False
+        if host.startswith("169.254.") or host.startswith("10.") or host.startswith("192.168."):
+            return False
+        if host.startswith("172.") and 16 <= int(host.split(".")[1]) <= 31:
+            return False
+        return any(host == suffix or host.endswith("." + suffix) for suffix in self._ALLOWED_HOST_SUFFIXES)
+
     def download_to_file(self, url: str, destination: Path) -> bool:
         destination.parent.mkdir(parents=True, exist_ok=True)
+        if not self._is_safe_download_url(url):
+            self.logger.error("Blocked SSRF-unsafe artwork URL: %s", url)
+            return False
         for attempt in range(ARTWORK_MAX_RETRIES):
             self._throttle()
             try:

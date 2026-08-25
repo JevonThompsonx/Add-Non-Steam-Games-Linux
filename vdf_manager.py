@@ -23,10 +23,16 @@ def serialize_shortcuts(data: dict) -> bytes:
     return vdf.binary_dumps(data)
 
 
+MAX_VDF_BYTES = 50 * 1024 * 1024  # 50 MiB safety limit
+
 def load_shortcuts(shortcuts_path: str | Path) -> dict:
     path = Path(shortcuts_path)
     if not path.exists() or path.stat().st_size == 0:
         return empty_shortcuts_data()
+
+    size = path.stat().st_size
+    if size > MAX_VDF_BYTES:
+        raise ValueError(f"VDF file {path} ({size} bytes) exceeds safety limit {MAX_VDF_BYTES}")
 
     payload = path.read_bytes()
     vdf = _import_vdf()
