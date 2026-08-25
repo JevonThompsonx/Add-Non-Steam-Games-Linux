@@ -198,8 +198,10 @@ def _is_skip_dir(directory_name: str) -> bool:
 
 
 def _path_contains_skip_keyword(path: Path) -> bool:
-    lowered_parts = [part.lower() for part in path.parts]
-    return any(keyword in part for part in lowered_parts for keyword in SKIP_PATH_KEYWORDS)
+    # Match against whole path *components* only, not substrings of random
+    # directory names (e.g. a temp dir like "tmpEMUxyz" must not trigger "emu").
+    lowered_parts = {part.lower() for part in path.parts}
+    return any(keyword in lowered_parts for keyword in SKIP_PATH_KEYWORDS)
 
 
 def _has_game_hints(files: list[str]) -> bool:
