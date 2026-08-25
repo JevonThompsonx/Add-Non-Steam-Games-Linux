@@ -684,6 +684,29 @@ class PerfRegressionTests(unittest.TestCase):
         # The cache should have been cleared at the start of the most recent scan.
         self.assertEqual(game_scanner._stat_cache.cache_info().currsize, 0)
 
+    def test_sgdb_response_cache_round_trip_and_ttl(self) -> None:
+        """N10: SGDBResponseCache caches a payload, serves it back, expires it
+        past TTL, and is a no-op when disabled (cache_dir=None)."""
+        import artwork_manager as am
+
+        # Disabled cache never stores/serves.
+        disabled = am.SGDBResponseCache(cache_dir=None)
+        self.assertFalse(disabled.enabled)
+        self.assertIsNone(disabled.get("https://x/y"))
+        disabled.put("https://x/y", {"data": []})  # must not raise
+        self.assertIsNone(disabled.get("https://x/y"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = am.SGDBResponseCache(cache_dir=Path(tmp), ttl_seconds=60)
+            payload = {"success": True, "data": [{"id": 1}]}
+            self.assertIsNone(cache.get("https://api/foo"))
+            cache.put("https://api/foo", payload)
+            self.assertEqual(cache.get("https://api/foo"), payload)
+
+            # Expired entry is dropped and reports a miss.
+            expired = am.SGDBResponseCache(cache_dir=Path(tmp), ttl_seconds=-1)
+            self.assertIsNone(expired.get("https://api/foo"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import tempfile
 import time
@@ -36,6 +37,69 @@ ARTWORK_DOWNLOAD_HEADERS = {
     "Referer": "https://www.steamgriddb.com/",
 }
 
+# N10 (perf): on-disk SGDB API response cache. TTL-bounded so artwork metadata
+# (search/autocomplete + per-game artwork listings) survives across runs without
+# re-hitting the network for every refresh. Downloads are never cached — only
+# the JSON metadata responses from SteamGridDB.
+DEFAULT_CACHE_TTL_SECONDS = 24 * 60 * 60  # 24h
+
+
+def default_cache_dir() -> Path:
+    return Path(tempfile.gettempdir()) / "steamgriddb-cache"
+
+
+class SGDBResponseCache:
+    """TTL-bounded on-disk JSON cache for SGDB API responses.
+
+    Keyed by the full request URL (incl. query params) so different searches and
+    art-style requests are cached separately. Only successful (200) JSON payloads
+    are cached; auth/rate-limit/transport errors bypass the cache entirely so a
+    transient failure never poisons a good entry.
+    """
+
+    def __init__(self, cache_dir: Path | None = None, ttl_seconds: int = DEFAULT_CACHE_TTL_SECONDS):
+        self.cache_dir = cache_dir
+        self.ttl_seconds = ttl_seconds
+        # Disabled when no cache dir is configured (e.g. tests force None).
+        self.enabled = cache_dir is not None
+
+    def _key_path(self, url: str) -> Path | None:
+        if not self.enabled or self.cache_dir is None:
+            return None
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", url)
+        safe = safe[-200:]
+        return self.cache_dir / f"{safe}.json"
+
+    def get(self, url: str) -> dict | None:
+        path = self._key_path(url)
+        if path is None or not path.exists():
+            return None
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if time.time() - raw.get("cached_at", 0) > self.ttl_seconds:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            return None
+        return raw.get("payload")
+
+    def put(self, url: str, payload: dict) -> None:
+        path = self._key_path(url)
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps({"cached_at": time.time(), "payload": payload}, separators=(",", ":")),
+                encoding="utf-8",
+            )
+        except OSError:
+            # Best-effort cache; never fail a request because the cache is unwritable.
+            pass
+
 
 @dataclass(slots=True)
 class ArtworkResult:
@@ -69,7 +133,7 @@ def resolve_api_key(prompt_if_missing: bool = True) -> str | None:
 
 
 class SteamGridDBClient:
-    def __init__(self, api_key: str, logger):
+    def __init__(self, api_key: str, logger, response_cache: SGDBResponseCache | None = None):
         import requests
 
         self._requests = requests
@@ -79,6 +143,8 @@ class SteamGridDBClient:
         self.session.headers.update({"Authorization": f"Bearer {api_key}"})
         self._download_session = requests.Session()
         self._last_request_at = 0.0
+        # N10: optional on-disk metadata cache; defaults to the shared temp dir.
+        self.response_cache = response_cache if response_cache is not None else SGDBResponseCache(default_cache_dir())
 
     def __enter__(self):
         return self
@@ -131,6 +197,15 @@ class SteamGridDBClient:
 
     def _request_json(self, endpoint: str, params: dict[str, str] | None = None) -> dict | None:
         url = f"{API_BASE_URL}{endpoint}"
+        if params:
+            from urllib.parse import urlencode
+
+            url = f"{url}?{urlencode(params)}"
+        # N10: serve cache hits without hitting the network.
+        cached = self.response_cache.get(url)
+        if cached is not None:
+            self.logger.debug("SGDB cache hit for %s", url)
+            return cached
         for attempt in range(ARTWORK_MAX_RETRIES):
             self._throttle()
             try:
@@ -157,6 +232,8 @@ class SteamGridDBClient:
             if not payload.get("success", False):
                 self.logger.warning("SteamGridDB request was not successful for %s", url)
                 return None
+            # N10: cache successful metadata responses for subsequent runs.
+            self.response_cache.put(url, payload)
             return payload
         return None
 
