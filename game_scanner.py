@@ -4,6 +4,7 @@ import fnmatch
 import os
 import stat
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 from config import (
@@ -100,6 +101,27 @@ def _path_is_engine_data(path: Path) -> bool:
     return False
 
 
+def _cached_stat(path: Path) -> os.stat_result | None:
+    """Cache ``stat()`` results for the duration of a discovery scan.
+
+    N12 (perf): every candidate file is stat'd at least twice (once in
+    ``_is_executable_file`` and again in ``_candidate_score`` for the exe size),
+    and the same files can be re-walked across directories. ``lru_cache`` keeps
+    the syscall count roughly proportional to the number of distinct files
+    rather than the number of checks.  ``OSError`` (missing/broken link) is
+    cached as ``None`` so a broken path isn't re-stat'd repeatedly either.
+    """
+    return _stat_cache(str(path))
+
+
+@lru_cache(maxsize=16384)
+def _stat_cache(path_str: str) -> os.stat_result | None:
+    try:
+        return os.stat(path_str)
+    except OSError:
+        return None
+
+
 def _is_game_executable(path: Path) -> bool:
     """High-level check: is this file a game executable worth scanning?
 
@@ -139,8 +161,10 @@ def _is_executable_file(path: Path) -> bool:
     least one executable bit as a meaningful sanity check.
     """
     try:
-        file_stat = path.stat()
+        file_stat = _cached_stat(path)
     except OSError:
+        return False
+    if file_stat is None:
         return False
 
     # Skip directories
@@ -274,8 +298,9 @@ def _candidate_score(game_dir: Path, exe_path: Path) -> float:
         score -= 10  # Wine/Proton EXE — still valid but prefer native
 
     try:
-        size_mb = exe_path.stat().st_size / (1024 * 1024)
-    except OSError:
+        stat_result = _cached_stat(exe_path)
+        size_mb = (stat_result.st_size / (1024 * 1024)) if stat_result is not None else 0.0
+    except (OSError, AttributeError):
         size_mb = 0.0
     score += min(size_mb, 50.0)
     return score
@@ -362,6 +387,10 @@ def discover_games(
 ) -> list[DiscoveredGame]:
     candidate_dirs: list[Path] = []
     seen_dirs: set[str] = set()
+
+    # N12: reset the per-scan stat cache so results reflect the current
+    # filesystem state (and don't accumulate across repeated scans).
+    _stat_cache.cache_clear()
 
     for known_dir in KNOWN_GAME_DIRS:
         expanded = known_dir.expanduser()

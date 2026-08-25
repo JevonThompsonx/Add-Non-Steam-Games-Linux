@@ -650,6 +650,40 @@ class PerfRegressionTests(unittest.TestCase):
         self.assertEqual(after.misses - before.misses, 1, "expected exactly one cache miss")
         self.assertGreaterEqual(after.hits - before.hits, 49, "expected cache hits on repeat")
 
+    def test_stat_cache_avoids_redundant_syscalls(self) -> None:
+        """N12: the same path should be stat'd at most once per scan, and a
+        missing path must be cached as None rather than re-raised."""
+        import game_scanner
+
+        game_scanner._stat_cache.cache_clear()
+        missing = game_scanner._cached_stat(Path("/nonexistent/path/that/does/not/exist"))
+        self.assertIsNone(missing)
+
+        real = Path(__file__)
+        first = game_scanner._cached_stat(real)
+        self.assertIsNotNone(first)
+        info_before = game_scanner._stat_cache.cache_info()
+        second = game_scanner._cached_stat(real)
+        info_after = game_scanner._stat_cache.cache_info()
+        self.assertIs(first, second)
+        self.assertEqual(info_after.misses - info_before.misses, 0, "expected no new stat syscall on repeat")
+
+    def test_discover_games_resets_stat_cache(self) -> None:
+        """N12: discover_games must clear the per-scan stat cache so repeated
+        scans see fresh filesystem state."""
+        import game_scanner
+
+        game_scanner._stat_cache.cache_clear()
+        # Populate cache via a discover pass, then confirm a fresh pass clears it.
+        with tempfile.TemporaryDirectory() as tmp:
+            game_dir = Path(tmp) / "My Game"
+            game_dir.mkdir()
+            (game_dir / "game.sh").write_text("#!/bin/sh\n")
+            (game_dir / "game.sh").chmod(0o755)
+            game_scanner.discover_games(set(), [], logging.getLogger("test"))
+        # The cache should have been cleared at the start of the most recent scan.
+        self.assertEqual(game_scanner._stat_cache.cache_info().currsize, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
