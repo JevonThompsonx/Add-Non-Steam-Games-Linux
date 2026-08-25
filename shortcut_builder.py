@@ -5,6 +5,7 @@ import os
 import re
 import struct
 from difflib import SequenceMatcher
+from functools import lru_cache
 from pathlib import Path
 
 from config import GENERIC_CONTAINER_DIRS, REQUIRED_SHORTCUT_DEFAULTS, SYSTEM_PATH_PARTS
@@ -63,6 +64,46 @@ ROMAN_NUMERALS = {
 }
 
 ROMAN_TO_ARABIC = {value: key for key, value in ROMAN_NUMERALS.items()}
+
+# ── Precompiled regexes ──────────────────────────────────────────────────────
+# Second audit: clean_game_name ran ~62 regex applications/call (16 explicit
+# re.sub + 2 loops over 31 patterns), none precompiled. Compiling once at module
+# scope removes all per-call pattern parsing.
+_RELEASE_TAG_RE = [re.compile(p, re.IGNORECASE) for p in RELEASE_TAG_PATTERNS]
+_NOISE_RE = [re.compile(p, re.IGNORECASE) for p in NOISE_PATTERNS]
+_TRAILING_NOISE_RE = [re.compile(p, re.IGNORECASE) for p in TRAILING_NOISE_PATTERNS]
+
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+# clean_game_name inline passes
+_CGN_STEAMRIP_RE = re.compile(r"[-_. ]*steamrip(?:\.com)?", re.IGNORECASE)
+_CGN_STEAMGG_RE = re.compile(r"[-_. ]*steamgg(?:\.net)?", re.IGNORECASE)
+_CGN_CAMEL_RE = re.compile(r"(?<=[a-z])(?=[A-Z]{2,}\b)")
+_CGN_UCAMEL_RE = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])")
+_CGN_VER_RE = re.compile(r"[-_.]v?\d+(?:\.\d+)+.*$", re.IGNORECASE)
+_CGN_LCAMEL_RE = re.compile(r"(?<=[a-z])(?=[A-Z])")
+_CGN_ALNUM_DIGIT_RE = re.compile(r"(?<=[A-Za-z])(?=\d)")
+_CGN_DIGIT_ALNUM_RE = re.compile(r"(?<=\d)(?=[A-Za-z])")
+_CGN_UUCAMEL_RE = re.compile(r"(?<=[A-Z])(?=[A-Z][A-Z][a-z])")
+_CGN_DOT_RE = re.compile(r"\.(?!\d)")
+_CGN_DASH_RE = re.compile(r"\s+-\s+")
+_CGN_COLON_RE = re.compile(r"\s*[:]\s*")
+_CGN_WS_RE = re.compile(r"\s+")
+
+# _smart_title roman-numeral passes
+_SMART_TITLE_ROMAN_RE = [
+    (re.compile(r"\bIi\b"), "II"),
+    (re.compile(r"\bIii\b"), "III"),
+    (re.compile(r"\bIv\b"), "IV"),
+    (re.compile(r"\bVi\b"), "VI"),
+    (re.compile(r"\bVii\b"), "VII"),
+    (re.compile(r"\bViii\b"), "VIII"),
+    (re.compile(r"\bIx\b"), "IX"),
+]
+
+# build_search_aliases roman/arabic variant expansion
+_ROMAN_TO_ARABIC_RE = [(re.compile(rf"\b{roman}\b"), arabic) for roman, arabic in ROMAN_TO_ARABIC.items()]
+_ARABIC_TO_ROMAN_RE = [(re.compile(rf"\b{arabic}\b"), roman) for arabic, roman in ROMAN_NUMERALS.items()]
 
 MANUAL_TITLE_ALIASES = {
     "acodyssey": ["Assassin's Creed Odyssey"],
@@ -185,8 +226,9 @@ def official_title_for(app_name: str) -> str | None:
     return OFFICIAL_TITLE_ALIASES.get(normalize_lookup_text(app_name))
 
 
+@lru_cache(maxsize=4096)
 def normalize_lookup_text(value: str) -> str:
-    text = re.sub(r"[^a-z0-9]+", " ", value.lower())
+    text = _NON_ALNUM_RE.sub(" ", value.lower())
     return " ".join(text.split())
 
 
@@ -206,13 +248,8 @@ def _smart_title(value: str) -> str:
             continue
         words.append(lowered.capitalize())
     titled = " ".join(words)
-    titled = re.sub(r"\bIi\b", "II", titled)
-    titled = re.sub(r"\bIii\b", "III", titled)
-    titled = re.sub(r"\bIv\b", "IV", titled)
-    titled = re.sub(r"\bVi\b", "VI", titled)
-    titled = re.sub(r"\bVii\b", "VII", titled)
-    titled = re.sub(r"\bViii\b", "VIII", titled)
-    titled = re.sub(r"\bIx\b", "IX", titled)
+    for pattern, replacement in _SMART_TITLE_ROMAN_RE:
+        titled = pattern.sub(replacement, titled)
     return titled
 
 
@@ -276,30 +313,31 @@ def get_unsigned_id(signed_appid: int) -> int:
     return struct.unpack("I", struct.pack("i", int(signed_appid)))[0]
 
 
+@lru_cache(maxsize=4096)
 def clean_game_name(folder_name: str) -> str:
     name = folder_name.strip()
     # Strip distribution-site suffixes BEFORE camelCase splitting so patterns
     # like "SteamRIP.com" and "SteamGG.NET" are removed while still contiguous.
-    name = re.sub(r"[-_. ]*steamrip(?:\.com)?", "", name, flags=re.IGNORECASE)
-    name = re.sub(r"[-_. ]*steamgg(?:\.net)?", "", name, flags=re.IGNORECASE)
-    name = re.sub(r"(?<=[a-z])(?=[A-Z]{2,}\b)", " ", name)
-    for pattern in RELEASE_TAG_PATTERNS:
-        name = re.sub(pattern, "", name, flags=re.IGNORECASE)
-    name = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", name)
-    name = re.sub(r"[-_.]v?\d+(?:\.\d+)+.*$", "", name, flags=re.IGNORECASE)
-    name = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name)
-    name = re.sub(r"(?<=[A-Za-z])(?=\d)", " ", name)
-    name = re.sub(r"(?<=\d)(?=[A-Za-z])", " ", name)
-    name = re.sub(r"(?<=[A-Z])(?=[A-Z][A-Z][a-z])", " ", name)
+    name = _CGN_STEAMRIP_RE.sub("", name)
+    name = _CGN_STEAMGG_RE.sub("", name)
+    name = _CGN_CAMEL_RE.sub(" ", name)
+    for pattern in _RELEASE_TAG_RE:
+        name = pattern.sub("", name)
+    name = _CGN_UCAMEL_RE.sub(" ", name)
+    name = _CGN_VER_RE.sub("", name)
+    name = _CGN_LCAMEL_RE.sub(" ", name)
+    name = _CGN_ALNUM_DIGIT_RE.sub(" ", name)
+    name = _CGN_DIGIT_ALNUM_RE.sub(" ", name)
+    name = _CGN_UUCAMEL_RE.sub(" ", name)
     name = name.replace("_", " ")
-    name = re.sub(r"\.(?!\d)", " ", name)
-    name = re.sub(r"\s+-\s+", " - ", name)
-    for pattern in NOISE_PATTERNS:
-        name = re.sub(pattern, " ", name, flags=re.IGNORECASE)
-    for pattern in TRAILING_NOISE_PATTERNS:
-        name = re.sub(pattern, "", name, flags=re.IGNORECASE)
-    name = re.sub(r"\s*[:]\s*", ": ", name)
-    name = re.sub(r"\s+", " ", name).strip(" -_.")
+    name = _CGN_DOT_RE.sub(" ", name)
+    name = _CGN_DASH_RE.sub(" - ", name)
+    for pattern in _NOISE_RE:
+        name = pattern.sub(" ", name)
+    for pattern in _TRAILING_NOISE_RE:
+        name = pattern.sub("", name)
+    name = _CGN_COLON_RE.sub(": ", name)
+    name = _CGN_WS_RE.sub(" ", name).strip(" -_.")
     normalized_lookup = normalize_lookup_text(name)
     official_title = OFFICIAL_TITLE_ALIASES.get(normalized_lookup)
     if official_title:
@@ -355,13 +393,13 @@ def build_search_aliases(app_name: str, exe_path: str = "", start_dir: str = "")
             if alias not in expanded:
                 expanded.append(alias)
         arabic_variant = candidate
-        for roman, arabic in ROMAN_TO_ARABIC.items():
-            arabic_variant = re.sub(rf"\b{roman}\b", arabic, arabic_variant)
+        for pattern, arabic in _ROMAN_TO_ARABIC_RE:
+            arabic_variant = pattern.sub(arabic, arabic_variant)
         if arabic_variant != candidate and arabic_variant not in expanded:
             expanded.append(arabic_variant)
         roman_variant = candidate
-        for arabic, roman in ROMAN_NUMERALS.items():
-            roman_variant = re.sub(rf"\b{arabic}\b", roman, roman_variant)
+        for pattern, roman in _ARABIC_TO_ROMAN_RE:
+            roman_variant = pattern.sub(roman, roman_variant)
         if roman_variant != candidate and roman_variant not in expanded:
             expanded.append(roman_variant)
 
@@ -556,9 +594,10 @@ def shortcut_completeness_score(shortcut: dict) -> int:
     return score
 
 
+@lru_cache(maxsize=8192)
 def similarity_score(left: str, right: str) -> float:
-    normalized_left = re.sub(r"[^a-z0-9]+", "", left.lower())
-    normalized_right = re.sub(r"[^a-z0-9]+", "", right.lower())
+    normalized_left = _NON_ALNUM_RE.sub("", left.lower())
+    normalized_right = _NON_ALNUM_RE.sub("", right.lower())
     if not normalized_left or not normalized_right:
         return 0.0
     return SequenceMatcher(None, normalized_left, normalized_right).ratio()

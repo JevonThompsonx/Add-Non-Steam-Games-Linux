@@ -599,5 +599,57 @@ class EnvSetupTests(unittest.TestCase):
         self.assertTrue(".env" in result or "Copy" in result or "Tip" in result, f"Unexpected output: {result}")
 
 
+# ---------------------------------------------------------------------------
+# Performance regression tests (Wave 2 perf items)
+# ---------------------------------------------------------------------------
+
+class PerfRegressionTests(unittest.TestCase):
+    def test_clean_game_name_regexes_are_precompiled(self) -> None:
+        """N9: the hot-path patterns must be compiled once at module scope,
+        not re-parsed on every call."""
+        import shortcut_builder as sb
+
+        for attr in (
+            "_NON_ALNUM_RE",
+            "_CGN_STEAMRIP_RE",
+            "_CGN_STEAMGG_RE",
+            "_CGN_VER_RE",
+            "_NOISE_RE",
+            "_RELEASE_TAG_RE",
+            "_TRAILING_NOISE_RE",
+            "_SMART_TITLE_ROMAN_RE",
+            "_ROMAN_TO_ARABIC_RE",
+            "_ARABIC_TO_ROMAN_RE",
+        ):
+            self.assertTrue(hasattr(sb, attr), f"missing precompiled regex set {attr}")
+
+    def test_clean_game_name_is_deterministic_and_stable(self) -> None:
+        """Spot-check a few representative inputs still normalize correctly
+        after the precompile/lru_cache refactor (N9)."""
+        cases = {
+            "Chrono-Trigger-SteamRIP.com": "Chrono Trigger",
+            "Cross.Blitz.Early.Access": "Cross Blitz",
+            "Dragon Quest I-II-SteamGG.NET": "Dragon Quest I & II",
+            "Neon.Abyss.2.v2025.08.01": "Neon Abyss 2",
+            "Hollow Knight - Silksong": "Hollow Knight: Silksong",
+            "Darksiders 2": "Darksiders 2",
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(clean_game_name(raw), expected, f"clean_game_name({raw!r})")
+
+    def test_lru_cache_short_circuits_repeated_calls(self) -> None:
+        """N9: repeated calls with identical input must hit the cache."""
+        import shortcut_builder
+
+        shortcut_builder.clean_game_name.cache_clear()
+        # Capture the cached function's hit/miss counters after a warm-up call.
+        before = shortcut_builder.clean_game_name.cache_info()
+        for _ in range(50):
+            shortcut_builder.clean_game_name("Hollow Knight - Silksong")
+        after = shortcut_builder.clean_game_name.cache_info()
+        self.assertEqual(after.misses - before.misses, 1, "expected exactly one cache miss")
+        self.assertGreaterEqual(after.hits - before.hits, 49, "expected cache hits on repeat")
+
+
 if __name__ == "__main__":
     unittest.main()
