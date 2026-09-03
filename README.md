@@ -6,9 +6,21 @@ Scan game directories, add non-Steam games to Steam, download artwork from Steam
 
 ```bash
 cp .env.example .env        # then add your STEAMGRIDDB_API_KEY
-pip install -r requirements.txt
-python main.py
+./run.sh                    # preferred launcher (see below)
 ```
+
+## `run.sh` launcher
+
+`./run.sh` is the preferred entry point: it picks `.venv/bin/python3` when
+present (system `python3` otherwise, 3.10+ required), bootstraps `.venv` and
+installs `requirements.txt` on first run, warns if `.env` is missing (copy
+from `.env.example`, add `STEAMGRIDDB_API_KEY`), then `exec`s
+`main.py "$@"` — all CLI flags pass through (e.g. `./run.sh --diagnose`).
+Manual alternative: `pip install -r requirements.txt && python main.py`.
+
+> Packaging note: there is no `pyproject.toml` yet — Wave 2 queue item in
+> MODERNIZATION-TODO.md (packaging metadata + `[tool.ruff/pytest/mypy]`
+> config). Deferred; `requirements.txt` + `run.sh` remain the install path.
 
 ## CLI
 
