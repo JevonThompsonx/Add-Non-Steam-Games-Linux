@@ -36,6 +36,27 @@ Effort: **S** (<1h), **M** (½–1 day), **L** (>1 day).
 - `mypy` "strict-ish" config is correct — **do NOT escalate to full `--strict`** on day one (large untyped-param churn).
 - `test_helpers.py` dead weight: **relocate `make_executable` to `tests/_helpers.py`** (private, not collected), don't delete the helper.
 
+### Update 2026-10-15 (documentation pass — no code changes)
+
+Verified against `git log`, the working tree and a live `make test`:
+
+- **Landed since this audit:** VDF size/depth bounds + artwork SSRF allow-list
+  (`86444fa`), precompiled regexes + `lru_cache` hot-path cleaners (`d2bb95e`),
+  TTL-bounded on-disk SGDB cache (`fdc5c43`), `Path.stat()` discovery cache
+  (`883e95a`), GitHub Actions pytest matrix + shellcheck (`1cb5f66`),
+  pre-commit shellcheck config (`3cca165`), Dependabot (`7be64f9`),
+  Makefile (`ab70180`), `.python-version` + `.editorconfig` (`8d6daf8`).
+  → the "No CI workflow" QoL item, the Wave-2 safety branch items, and the
+  performance branch cheap wins are now **done**; the checkboxes below are not
+  updated and should be treated as stale.
+- **Still open:** `pyproject.toml`, `argparse`/subcommand CLI, `mypy`,
+  upper-bound/lock for `requests`, `tests/_helpers.py` relocation,
+  alias-dict consolidation, `ThreadPoolExecutor` artwork stage,
+  `LOG_LEVEL` override, documenting `auto-run.py`/`refresh-art.py`.
+- **Branch state:** `master` is now at `ae2d1ba` (not the `0ad5026` baseline),
+  UNPUSHED by one commit.
+- **Suite:** green — **78 passed + 18 subtests** (was 72 + 18).
+
 ---
 
 ## Security
